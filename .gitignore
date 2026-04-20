@@ -1,47 +1,4 @@
-# Python
-venv/
+node_modules/
 __pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-*.egg-info/
-dist/
-build/
-.ruff_cache/
-
-# Environment — NEVER commit these
 .env
-*.env.local
-*.env.production
-
-# Java / Maven
-backend-java/target/
-*.class
-*.jar
-*.war
-.mvn/wrapper/maven-wrapper.jar
-
-# Node / React
-frontend/node_modules/
-frontend/dist/
-frontend/.vite/
-
-# IDE
-.idea/
-.vscode/
-*.swp
-*.swo
-.DS_Store
-Thumbs.db
-
-# Weaviate local data
-weaviate-data/
-
-# Logs
-*.log
-logs/
-
-# Test artifacts
-htmlcov/
-.coverage
-coverage.xml
+venv/

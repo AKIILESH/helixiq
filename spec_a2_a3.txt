@@ -1,0 +1,939 @@
+
+MolOracle
+AI Drug Discovery Platform
+Agents A2 & A3 — Engineering Specification for Gemini Code Generation
+Document 1
+Synthesis Agent (A2) — Python Spec
+Document 2
+Toxicity Agent (A3) — Python Spec
+
+Technoverse Hackathon 2026  |  Life Sciences Track  |  Runs after Hypothesis Agent (A1)
+
+
+Document 1
+Synthesis Agent (A2) — Complete Engineering Specification
+This document tells Gemini exactly what to build for the Synthesis Agent (Agent 2) of MolOracle. Gemini must produce a single file: agents/synthesis.py. This agent runs immediately after the Hypothesis Agent and receives its JSON output as input.
+What this agent does in one sentence
+Given a candidate drug class from the Hypothesis Agent, the Synthesis Agent uses an LLM to generate SMILES molecular structures, then validates each structure with RDKit chemistry checks, scores them against Lipinski's Rule of Five, and returns a ranked list of the top 5 drug-like molecules.
+
+1. Position in Pipeline
+The Synthesis Agent is Agent 2. It receives output from Agent 1 and passes results to Agent 3.
+
+A1 (Hypothesis Agent)  →  A2 (Synthesis Agent)  →  A3 (Toxicity Agent)  →  A4 (Regulatory Writer)
+
+A2 receives:  hypothesis_output dict from A1   (contains mechanisms list)
+A2 returns:   synthesis_output dict             (contains molecules list)
+
+Runtime target:  18 to 40 seconds from pipeline start
+                 (A2 itself should complete in under 22 seconds)
+
+2. File Location
+moloracle-api/
+├── agents/
+│   ├── hypothesis.py    ← already built (A1)
+│   └── synthesis.py     ← CREATE THIS FILE (A2)
+├── main.py
+└── requirements.txt
+
+3. Imports and Dependencies
+import os, json, re, asyncio
+from typing import Optional
+from dotenv import load_dotenv
+
+# RDKit — chemistry validation and scoring
+from rdkit import Chem
+from rdkit.Chem import Descriptors, QED
+from rdkit.Chem import rdMolDescriptors
+
+# LangChain / LangGraph
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
+from langchain_core.messages import HumanMessage, SystemMessage
+
+load_dotenv()
+
+LLM_MODEL = os.getenv('LLM_MODEL', 'gpt-4o-mini')
+
+RDKit installation note
+Install with: pip install rdkit-pypi. Do NOT use pip install rdkit — that is a different package. Verify with: python -c "from rdkit import Chem; print('RDKit OK')"
+
+4. Tool Definitions
+4.1 Tool 1 — generate_smiles
+This tool calls the LLM to generate SMILES strings for a given drug class. The LLM is the generative engine here — not RDKit.
+
+Parameter
+Specification
+Function name
+generate_smiles
+Decorator
+@tool
+Input: candidate_class
+str — the drug class description from A1, e.g. '3rd-gen acrylamide covalent EGFR inhibitor'
+Input: n
+int — number of SMILES to generate. Default: 12. Must not exceed 15.
+Returns
+str — JSON array of SMILES strings, e.g. ["CC1=CC2=C...", "COC1=CC..."]
+LLM call
+Yes — calls the LLM with a chemistry-specific prompt
+Error handling
+If LLM returns non-parseable JSON: return '[]'
+
+@tool
+def generate_smiles(candidate_class: str, n: int = 12) -> str:
+    '''Generate SMILES molecular structures for a given drug candidate class.
+    Uses LLM chemistry knowledge to create novel drug-like molecules.
+    Args:
+        candidate_class: Description of the type of molecule to generate
+        n: Number of SMILES strings to generate (default 12, max 15)
+    Returns:
+        JSON array string of SMILES strings
+    '''
+    llm = ChatOpenAI(model=LLM_MODEL, temperature=0.7)  # slightly creative
+
+    prompt = f'''You are a computational medicinal chemist.
+Generate exactly {min(n, 15)} novel SMILES strings for: {candidate_class}
+
+Requirements for each SMILES:
+- Must be a valid SMILES string that RDKit can parse
+- Molecular weight between 350 and 550 Da
+- Contains the key pharmacophore for this drug class
+- Structurally diverse from each other (different scaffolds when possible)
+- Drug-like (not peptides, not polymers, not inorganic salts)
+
+Return ONLY a valid JSON array of SMILES strings. Nothing else.
+Example format: ["CCOc1ccc2ncnc(Nc3ccc...", "COc1cc2c(Nc3..."]
+Do not include any explanation, numbering, or text outside the JSON array.'''
+
+    try:
+        response = llm.invoke(prompt)
+        content = response.content.strip()
+        # Strip markdown fences if present
+        content = re.sub(r'```(?:json)?\s*', '', content).strip()
+        content = re.sub(r'```\s*$', '', content).strip()
+        # Validate it parses as a list
+        parsed = json.loads(content)
+        if not isinstance(parsed, list):
+            return '[]'
+        return json.dumps(parsed)
+    except Exception:
+        return '[]'
+
+4.2 Tool 2 — validate_and_score_smiles
+This is the core RDKit tool. It validates each SMILES, computes molecular properties, and applies Lipinski's Rule of Five.
+
+Parameter
+Specification
+Function name
+validate_and_score_smiles
+Decorator
+@tool
+Input: smiles_json
+str — JSON array of SMILES strings (output of generate_smiles)
+Returns
+str — JSON array of scored molecule objects, sorted by overall_score descending
+Rejects
+Any SMILES that RDKit cannot parse — silently excluded from output
+Lipinski Rule of Five
+MW < 500, LogP < 5, HBD < 5, HBA < 10. All four must pass.
+lipinski_pass field
+True only if ALL FOUR rules pass. False if any one fails.
+
+Exact properties to compute for each valid molecule:
+Property key
+RDKit function
+Description
+mw
+Descriptors.MolWt
+Molecular weight in Da (float, 2 decimal places)
+logp
+Descriptors.MolLogP
+Lipophilicity (float, 2 decimal places)
+hbd
+rdMolDescriptors.CalcNumHBD
+Hydrogen bond donors (int)
+hba
+rdMolDescriptors.CalcNumHBA
+Hydrogen bond acceptors (int)
+tpsa
+Descriptors.TPSA
+Topological polar surface area in A^2 (float)
+rotatable_bonds
+rdMolDescriptors.CalcNumRotatableBonds
+Number of rotatable bonds (int)
+qed
+QED.qed
+Quantitative estimate of drug-likeness 0-1 (float, 3 decimal places)
+lipinski_pass
+All four Ro5 rules checked
+True if MW<500 AND LogP<5 AND HBD<5 AND HBA<10
+lipinski_failures
+list of failed rules
+List of strings, e.g. ['MW > 500', 'LogP > 5']. Empty list if all pass.
+synth_score
+formula below
+Synthesizability proxy: 1 to 10. Lower = easier to make.
+overall_score
+formula below
+Composite drug-likeness score 0-100. Used for ranking.
+
+Synthesizability score formula — use this exact calculation:
+# Proxy synthesizability score: 1 (easy) to 10 (hard)
+# Based on: ring count, rotatable bonds, stereocenters, MW
+def calc_synth_score(mol) -> float:
+    rings = rdMolDescriptors.CalcNumRings(mol)
+    rot   = rdMolDescriptors.CalcNumRotatableBonds(mol)
+    chiral = len(Chem.FindMolChiralCenters(mol, includeUnassigned=True))
+    mw    = Descriptors.MolWt(mol)
+    score = 1.0 + (rings * 0.5) + (rot * 0.2) + (chiral * 0.8) + (max(0, mw - 400) * 0.01)
+    return round(min(10.0, max(1.0, score)), 1)
+
+Overall score formula — composite drug-likeness 0 to 100:
+# Overall score: higher = better drug candidate
+def calc_overall_score(mol, mw, logp, hbd, hba, synth, qed_val, lipinski_pass) -> int:
+    if not lipinski_pass:
+        return int(qed_val * 40)   # Lipinski failures are heavily penalised
+    # Base from QED (0-1 -> 0-50 points)
+    score = qed_val * 50
+    # MW bonus: closer to 400 Da = better
+    score += max(0, 15 - abs(mw - 400) * 0.1)
+    # LogP bonus: closer to 2.5 = better
+    score += max(0, 15 - abs(logp - 2.5) * 3)
+    # Synth penalty: higher synth_score = harder to make
+    score -= max(0, (synth - 3) * 2)
+    return int(min(100, max(0, score)))
+
+Complete implementation of validate_and_score_smiles:
+@tool
+def validate_and_score_smiles(smiles_json: str) -> str:
+    '''Validate SMILES strings with RDKit and score by drug-likeness.
+    Applies Lipinski Rule of Five. Returns ranked scored molecules.
+    Args:
+        smiles_json: JSON array of SMILES strings from generate_smiles
+    Returns:
+        JSON array of scored molecule objects sorted by overall_score descending
+    '''
+    try:
+        smiles_list = json.loads(smiles_json)
+    except Exception:
+        return '[]'
+
+    results = []
+    for i, smi in enumerate(smiles_list):
+        # Step 1: validate SMILES — skip if invalid
+        mol = Chem.MolFromSmiles(str(smi))
+        if mol is None:
+            continue
+
+        # Step 2: compute all properties
+        mw    = round(Descriptors.MolWt(mol), 2)
+        logp  = round(Descriptors.MolLogP(mol), 2)
+        hbd   = rdMolDescriptors.CalcNumHBD(mol)
+        hba   = rdMolDescriptors.CalcNumHBA(mol)
+        tpsa  = round(Descriptors.TPSA(mol), 1)
+        rot   = rdMolDescriptors.CalcNumRotatableBonds(mol)
+        qed_v = round(QED.qed(mol), 3)
+        synth = calc_synth_score(mol)
+
+        # Step 3: Lipinski Rule of Five
+        failures = []
+        if mw  >= 500: failures.append(f'MW {mw:.0f} >= 500')
+        if logp >= 5:  failures.append(f'LogP {logp:.1f} >= 5')
+        if hbd  >= 5:  failures.append(f'HBD {hbd} >= 5')
+        if hba  >= 10: failures.append(f'HBA {hba} >= 10')
+        lipinski_pass = len(failures) == 0
+
+        # Step 4: overall score
+        overall = calc_overall_score(mol, mw, logp, hbd, hba, synth, qed_v, lipinski_pass)
+
+        results.append({
+            'id':              f'MOL-{i+1:03d}',
+            'smiles':          smi,
+            'mw':              mw,
+            'logp':            logp,
+            'hbd':             hbd,
+            'hba':             hba,
+            'tpsa':            tpsa,
+            'rotatable_bonds': rot,
+            'qed':             qed_v,
+            'synth_score':     synth,
+            'lipinski_pass':   lipinski_pass,
+            'lipinski_failures': failures,
+            'overall_score':   overall,
+        })
+
+    # Sort: Lipinski passers first, then by overall_score descending
+    results.sort(key=lambda x: (not x['lipinski_pass'], -x['overall_score']))
+
+    # Assign final rank
+    for rank, mol in enumerate(results, 1):
+        mol['rank'] = rank
+
+    return json.dumps(results)
+
+5. System Prompt
+SYSTEM_PROMPT = """You are a computational medicinal chemist specialising in
+kinase inhibitor drug design.
+
+Your task: Given a candidate drug class from a hypothesis agent, generate novel
+molecular structures and evaluate their drug-likeness.
+
+INSTRUCTIONS:
+1. Call generate_smiles with the candidate_class to get 12 SMILES structures.
+
+2. Call validate_and_score_smiles with the generated SMILES to get scored molecules.
+
+3. If fewer than 3 valid molecules pass Lipinski (lipinski_pass=true), call
+   generate_smiles AGAIN with a modified description emphasizing lower MW and
+   lower LogP, then validate again.
+
+4. Return a JSON object with this exact structure:
+{
+  'molecules': [first 5 from validated results, sorted by overall_score],
+  'total_generated': <int — total SMILES generated by LLM>,
+  'total_valid': <int — passed RDKit validation>,
+  'total_lipinski_pass': <int — passed all 4 Lipinski rules>,
+  'total_eliminated': <int — failed validation or Lipinski>,
+  'candidate_class_used': <str — the class description you used>
+}
+
+IMPORTANT: molecules array must contain at most 5 items.
+Return ONLY valid JSON. No prose outside the JSON."""
+
+6. Main Function — run_synthesis
+Parameter
+Specification
+Function name
+run_synthesis
+Signature
+async def run_synthesis(hypothesis_output: dict) -> dict
+Input
+dict — the full return value from run_hypothesis()
+Reads from input
+hypothesis_output['mechanisms'][0]['candidate_class'] — uses rank 1 mechanism
+Returns
+dict — synthesis output with molecules list
+Max runtime
+22 seconds (asyncio.wait_for timeout)
+On success
+dict with keys: molecules, total_generated, total_valid, total_lipinski_pass, total_eliminated, candidate_class_used
+On failure
+{'error': str, 'molecules': [], 'total_generated': 0, ...}
+
+async def run_synthesis(hypothesis_output: dict) -> dict:
+    '''
+    Run the Synthesis Agent. Generates and scores drug candidate molecules.
+    Args:
+        hypothesis_output: dict returned by run_hypothesis()
+    Returns:
+        dict with molecules list and generation statistics
+    '''
+    # Extract the top-ranked candidate class from hypothesis output
+    try:
+        mechanisms = hypothesis_output.get('mechanisms', [])
+        if not mechanisms:
+            raise ValueError('No mechanisms in hypothesis output')
+        # Use rank 1 mechanism (already sorted by rank)
+        top_mechanism = sorted(mechanisms, key=lambda m: m.get('rank', 99))[0]
+        candidate_class = top_mechanism['candidate_class']
+    except Exception as e:
+        return {
+            'error': f'Could not extract candidate class from hypothesis: {str(e)}',
+            'molecules': [], 'total_generated': 0, 'total_valid': 0,
+            'total_lipinski_pass': 0, 'total_eliminated': 0,
+            'candidate_class_used': 'unknown'
+        }
+
+    llm   = ChatOpenAI(model=LLM_MODEL, temperature=0)
+    tools = [generate_smiles, validate_and_score_smiles]
+    agent = create_react_agent(llm, tools)
+
+    user_message = (
+        f'Generate and evaluate drug candidate molecules for this class:\n'
+        f'{candidate_class}\n\n'
+        f'Generate 12 SMILES, validate them, and return the top 5 scored molecules.'
+    )
+
+    try:
+        result = await asyncio.wait_for(
+            agent.ainvoke({
+                'messages': [
+                    SystemMessage(content=SYSTEM_PROMPT),
+                    HumanMessage(content=user_message)
+                ]
+            }),
+            timeout=22.0
+        )
+        final = result['messages'][-1].content
+        clean = re.sub(r'```(?:json)?\s*', '', final).strip()
+        clean = re.sub(r'```\s*$', '', clean).strip()
+        parsed = json.loads(clean)
+        if 'molecules' not in parsed:
+            raise ValueError('LLM returned JSON without molecules key')
+        return parsed
+    except asyncio.TimeoutError:
+        return {'error': 'Synthesis agent timed out after 22 seconds',
+                'molecules': [], 'total_generated': 0, 'total_valid': 0,
+                'total_lipinski_pass': 0, 'total_eliminated': 0,
+                'candidate_class_used': candidate_class}
+    except Exception as e:
+        return {'error': f'Synthesis agent failed: {str(e)}',
+                'molecules': [], 'total_generated': 0, 'total_valid': 0,
+                'total_lipinski_pass': 0, 'total_eliminated': 0,
+                'candidate_class_used': candidate_class}
+
+7. Exact Output Format
+When called with valid hypothesis output for EGFR L858R, run_synthesis must return a dict like this:
+{
+  'molecules': [
+    {
+      'id': 'MOL-001',
+      'rank': 1,
+      'smiles': 'CC1=CC2=C(C=C1)N=CN=C2NC3=CC(=C(C=C3)OCC4=CC=CC=N4)Cl',
+      'mw': 432.0,
+      'logp': 2.8,
+      'hbd': 2,
+      'hba': 6,
+      'tpsa': 78.4,
+      'rotatable_bonds': 5,
+      'qed': 0.721,
+      'synth_score': 3.2,
+      'lipinski_pass': true,
+      'lipinski_failures': [],
+      'overall_score': 83
+    },
+    {
+      'id': 'MOL-002',
+      'rank': 2,
+      'smiles': 'COC1=CC2=NC=NC(=C2C=C1)NC3=NC=CC(=N3)N4CCN(CC4)C',
+      'mw': 448.1,
+      'logp': 2.1,
+      'hbd': 3,
+      'hba': 8,
+      'tpsa': 94.1,
+      'rotatable_bonds': 4,
+      'qed': 0.688,
+      'synth_score': 4.1,
+      'lipinski_pass': true,
+      'lipinski_failures': [],
+      'overall_score': 79
+    }
+    // ... up to 5 molecules total
+  ],
+  'total_generated': 12,
+  'total_valid': 9,
+  'total_lipinski_pass': 4,
+  'total_eliminated': 8,
+  'candidate_class_used': '4th-gen acrylamide covalent EGFR inhibitor targeting Cys797'
+}
+
+8. Test Function
+if __name__ == '__main__':
+    # Minimal mock hypothesis output for standalone testing
+    mock_hypothesis = {
+        'mechanisms': [{
+            'rank': 1,
+            'mechanism': 'Covalent Cys797 inhibition',
+            'candidate_class': '4th-gen acrylamide covalent EGFR inhibitor with
+                                extended back-pocket binding for C797S resistance',
+            'key_pmids': ['29151359', '26632267'],
+            'confidence': 'high',
+        }]
+    }
+    print('Testing Synthesis Agent (A2)...')
+    print('Input: EGFR covalent inhibitor candidate class')
+    print('-' * 60)
+    result = asyncio.run(run_synthesis(mock_hypothesis))
+    if 'error' in result and result['error']:
+        print(f'FAILED: {result["error"]}')
+    else:
+        mols = result['molecules']
+        print(f'SUCCESS: {len(mols)} molecules returned')
+        print(f'Generated: {result["total_generated"]}  Valid: {result["total_valid"]}  Lipinski pass: {result["total_lipinski_pass"]}')
+        for m in mols:
+            lk = 'PASS' if m['lipinski_pass'] else 'FAIL'
+            print(f'  #{m["rank"]} {m["id"]}  MW:{m["mw"]}  LogP:{m["logp"]}  Score:{m["overall_score"]}  Ro5:{lk}')
+    print('-' * 60)
+    print('Test complete. Expect 3-5 molecules with lipinski_pass=true.')
+    print('Run: python agents/synthesis.py')
+
+IMPORTANT FOR GEMINI
+After generating synthesis.py, run: python agents/synthesis.py — you must see SUCCESS and at least 3 molecules with lipinski_pass=true and overall_score above 50. If you see FAILED or 0 molecules, the RDKit import or the LLM SMILES generation is broken. Fix it before declaring done.
+
+
+Document 2
+Toxicity Agent (A3) — Complete Engineering Specification
+This document tells Gemini exactly what to build for the Toxicity Agent (Agent 3) of MolOracle. Gemini must produce a single file: agents/toxicity.py. This agent runs immediately after the Synthesis Agent and receives its molecule list as input.
+What this agent does in one sentence
+Given the list of drug candidate molecules from the Synthesis Agent, the Toxicity Agent runs full ADMET (Absorption, Distribution, Metabolism, Excretion, Toxicity) prediction on each molecule using the admet-ai library, applies safety filters, and returns a verdict of ADVANCE or ELIMINATE for each molecule with full justification.
+
+1. Position in Pipeline
+A1 (Hypothesis)  →  A2 (Synthesis)  →  A3 (Toxicity Agent)  →  A4 (Regulatory Writer)
+
+A3 receives:  synthesis_output dict from A2  (contains molecules list)
+A3 returns:   toxicity_output dict            (contains assessed_molecules list)
+
+Runtime target:  40 to 62 seconds from pipeline start
+                 (A3 itself should complete in under 22 seconds)
+
+2. File Location
+moloracle-api/
+├── agents/
+│   ├── hypothesis.py    ← already built (A1)
+│   ├── synthesis.py     ← already built (A2)
+│   └── toxicity.py      ← CREATE THIS FILE (A3)
+
+3. Imports and Dependencies
+import os, json, asyncio
+from typing import Optional
+from dotenv import load_dotenv
+
+# admet-ai — ADMET prediction via graph neural network
+from admet_ai import ADMETModel
+
+# LangChain — for orchestration (this agent uses tools directly, minimal LLM)
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
+from langchain_core.messages import HumanMessage, SystemMessage
+
+load_dotenv()
+
+LLM_MODEL = os.getenv('LLM_MODEL', 'gpt-4o-mini')
+
+# Singleton ADMET model — load once, reuse
+_admet_model: Optional[ADMETModel] = None
+
+def get_admet_model() -> ADMETModel:
+    global _admet_model
+    if _admet_model is None:
+        _admet_model = ADMETModel()   # downloads model on first run (~200MB, cached)
+    return _admet_model
+
+admet-ai installation note
+Install with: pip install admet-ai. First run downloads the GNN model weights (~200MB) and caches them. Subsequent runs are fast. Verify: python -c "from admet_ai import ADMETModel; print('admet-ai OK')"
+
+4. ADMET Safety Thresholds — Hard-code These Exactly
+These are the safety cutoffs used to make ADVANCE / ELIMINATE decisions. Do not change these values:
+Property
+Safe if BELOW
+Unit
+Clinical significance
+hERG cardiotoxicity
+0.50
+probability
+hERG inhibition causes potentially fatal cardiac arrhythmia (long QT syndrome). The #1 cause of late-stage drug failures.
+AMES mutagenicity
+0.50
+probability
+AMES test predicts DNA damage potential. Mutagenic compounds are carcinogenic risk.
+Hepatotoxicity
+0.50
+probability
+Liver toxicity — the most common organ affected by drug-induced injury.
+BBB penetration
+0.70
+probability
+For cancer drugs, brain penetration is usually undesirable — causes CNS side effects.
+CYP3A4 inhibition
+0.60
+probability
+CYP3A4 metabolises 50% of drugs. Inhibition causes dangerous drug-drug interactions.
+
+AUTOMATIC ELIMINATION RULE: If hERG >= 0.50 OR AMES >= 0.50, the molecule is ELIMINATED regardless of any other property. These two are non-negotiable.
+
+5. Tool Definitions
+5.1 Tool 1 — predict_admet
+This is the core tool. It calls the admet-ai model on a list of SMILES and returns full ADMET profiles.
+
+Parameter
+Specification
+Function name
+predict_admet
+Decorator
+@tool
+Input: molecules_json
+str — JSON array of molecule objects from validate_and_score_smiles
+Returns
+str — JSON array of molecule objects with admet dict added to each
+ADMET model
+admet_ai.ADMETModel — loaded via get_admet_model()
+Input to model
+list of SMILES strings extracted from molecules_json
+Error handling
+If a SMILES fails prediction: set all values to -1.0, mark as prediction_failed=true
+
+The admet dict added to each molecule must contain exactly these keys:
+# These are the exact admet-ai property names to extract.
+# admet-ai returns a pandas DataFrame — access by column name.
+
+ADMET_PROPERTIES = {
+    # Property name in admet-ai  :  key name in our output dict
+    'Caco2_Wang':                 'caco2',         # log cm/s, absorption
+    'BBB_Martini':                'bbb',           # 0-1 probability
+    'CYP3A4_Substrate_CarbonMangels': 'cyp3a4',   # 0-1 probability
+    'hERG':                       'herg',          # 0-1 probability
+    'AMES':                       'ames',          # 0-1 probability
+    'DILI':                       'hepatotox',     # 0-1 probability, drug-induced liver injury
+}
+
+# Note: admet-ai property names may vary by version.
+# If a property name is not found, try these alternatives:
+# hERG -> 'hERG_Karim', BBB -> 'BBB_Adenot', Caco2 -> 'Caco2_Wang'
+# Always check: model.predict(['CCO']).columns.tolist() to see available properties
+
+@tool
+def predict_admet(molecules_json: str) -> str:
+    '''Predict ADMET properties for a list of drug candidate molecules.
+    Uses admet-ai graph neural network trained on Tox21 and ChEMBL.
+    Args:
+        molecules_json: JSON array of molecule objects (from synthesis agent)
+    Returns:
+        JSON array of molecule objects with admet profile added to each
+    '''
+    try:
+        molecules = json.loads(molecules_json)
+    except Exception:
+        return '[]'
+
+    model = get_admet_model()
+    smiles_list = [m['smiles'] for m in molecules]
+
+    # Run prediction — returns a pandas DataFrame
+    try:
+        df = model.predict(smiles=smiles_list)
+    except Exception as e:
+        # If batch fails, mark all as failed
+        for m in molecules:
+            m['admet'] = _empty_admet(error=str(e))
+        return json.dumps(molecules)
+
+    # Map admet-ai columns to our output keys
+    # Get available columns to handle version differences
+    available_cols = df.columns.tolist()
+
+    def get_col(df_row, candidates, default=-1.0):
+        '''Try multiple column name candidates, return first match.'''
+        for c in candidates:
+            if c in available_cols:
+                val = df_row[c]
+                return round(float(val), 4) if val is not None else default
+        return default
+
+    for i, mol in enumerate(molecules):
+        try:
+            row = df.iloc[i]
+            mol['admet'] = {
+                'caco2':     get_col(row, ['Caco2_Wang', 'Caco2']),
+                'bbb':       get_col(row, ['BBB_Martini', 'BBB_Adenot', 'BBB']),
+                'cyp3a4':    get_col(row, ['CYP3A4_Substrate_CarbonMangels', 'CYP3A4']),
+                'herg':      get_col(row, ['hERG', 'hERG_Karim']),
+                'ames':      get_col(row, ['AMES']),
+                'hepatotox': get_col(row, ['DILI', 'Hepatotoxicity']),
+                'prediction_failed': False,
+            }
+        except Exception as e:
+            mol['admet'] = _empty_admet(error=str(e))
+
+    return json.dumps(molecules)
+
+def _empty_admet(error: str = '') -> dict:
+    return {
+        'caco2': -1.0, 'bbb': -1.0, 'cyp3a4': -1.0,
+        'herg': -1.0,  'ames': -1.0, 'hepatotox': -1.0,
+        'prediction_failed': True, 'error': error
+    }
+
+5.2 Tool 2 — apply_safety_filters
+Applies the safety threshold rules and assigns a verdict to each molecule.
+
+Parameter
+Specification
+Function name
+apply_safety_filters
+Decorator
+@tool
+Input: molecules_json
+str — JSON array from predict_admet (molecules with admet dicts)
+Returns
+str — JSON array with verdict, verdict_reason, and safety_flags added to each molecule
+verdict field
+str — exactly 'ADVANCE' or 'ELIMINATE'
+verdict_reason
+str — plain English explanation of why the verdict was reached
+safety_flags
+list of str — which specific thresholds were exceeded, empty if all safe
+overall_safe
+bool — True if verdict is ADVANCE
+
+@tool
+def apply_safety_filters(molecules_json: str) -> str:
+    '''Apply ADMET safety thresholds and assign ADVANCE or ELIMINATE verdict.
+    Args:
+        molecules_json: JSON array from predict_admet
+    Returns:
+        JSON array with verdict, verdict_reason, safety_flags added
+    '''
+    try:
+        molecules = json.loads(molecules_json)
+    except Exception:
+        return '[]'
+
+    # Safety thresholds
+    THRESHOLDS = {
+        'herg':      0.50,
+        'ames':      0.50,
+        'hepatotox': 0.50,
+        'bbb':       0.70,
+        'cyp3a4':    0.60,
+    }
+
+    LABELS = {
+        'herg':      'hERG cardiotoxicity (cardiac arrhythmia risk)',
+        'ames':      'AMES mutagenicity (DNA damage / carcinogenicity risk)',
+        'hepatotox': 'Hepatotoxicity (liver injury risk)',
+        'bbb':       'High BBB penetration (CNS side effects risk)',
+        'cyp3a4':    'CYP3A4 inhibition (drug-drug interaction risk)',
+    }
+
+    for mol in molecules:
+        admet = mol.get('admet', {})
+        flags = []
+        auto_eliminate = False
+
+        for prop, threshold in THRESHOLDS.items():
+            val = admet.get(prop, -1.0)
+            if val < 0:   # prediction failed for this property
+                continue
+            if val >= threshold:
+                flags.append(f'{LABELS[prop]}: {val:.2f} (threshold {threshold})')
+                if prop in ('herg', 'ames'):  # automatic elimination
+                    auto_eliminate = True
+
+        if admet.get('prediction_failed'):
+            mol['verdict']        = 'ELIMINATE'
+            mol['verdict_reason']  = 'ADMET prediction failed — cannot assess safety'
+            mol['safety_flags']    = ['ADMET prediction error']
+            mol['overall_safe']    = False
+        elif auto_eliminate or len(flags) >= 3:
+            # Eliminate if hERG or AMES failed, or if 3+ thresholds exceeded
+            mol['verdict']        = 'ELIMINATE'
+            mol['verdict_reason']  = (
+                f'Eliminated due to: {flags[0]}' if auto_eliminate
+                else f'Eliminated: {len(flags)} safety thresholds exceeded'
+            )
+            mol['safety_flags']    = flags
+            mol['overall_safe']    = False
+        elif len(flags) == 0:
+            mol['verdict']        = 'ADVANCE'
+            mol['verdict_reason']  = (
+                'All ADMET safety thresholds passed. hERG, AMES, and hepatotoxicity
+                 within safe limits. Recommended for further development.'
+            )
+            mol['safety_flags']    = []
+            mol['overall_safe']    = True
+        else:  # 1-2 flags but not auto-eliminate
+            mol['verdict']        = 'ADVANCE'
+            mol['verdict_reason']  = (
+                f'Advances with caution: {len(flags)} minor flag(s). '
+                f'Monitor in further testing: {flags[0]}'
+            )
+            mol['safety_flags']    = flags
+            mol['overall_safe']    = True
+
+    return json.dumps(molecules)
+
+6. System Prompt
+SYSTEM_PROMPT = """You are a pharmaceutical safety scientist specialising in
+preclinical ADMET prediction and regulatory toxicology.
+
+Your task: Given a list of drug candidate molecules from the synthesis agent,
+predict their ADMET profiles and determine which are safe to advance.
+
+INSTRUCTIONS:
+1. Call predict_admet with the full molecules JSON to get ADMET profiles.
+
+2. Call apply_safety_filters with the ADMET-annotated molecules to get verdicts.
+
+3. Return a JSON object with this exact structure:
+{
+  'assessed_molecules': [all molecules with admet + verdict + safety_flags],
+  'advanced': [only molecules where verdict is ADVANCE],
+  'eliminated': [only molecules where verdict is ELIMINATE],
+  'summary': {
+    'total_assessed': <int>,
+    'total_advanced': <int>,
+    'total_eliminated': <int>,
+    'key_finding': '<one sentence describing the most important safety finding>'
+  }
+}
+
+IMPORTANT: The assessed_molecules list must preserve ALL molecules (both ADVANCE
+and ELIMINATE) so the frontend can display the full comparison.
+Return ONLY valid JSON. No prose outside the JSON."""
+
+7. Main Function — run_toxicity
+Parameter
+Specification
+Function name
+run_toxicity
+Signature
+async def run_toxicity(synthesis_output: dict) -> dict
+Input
+dict — the full return value from run_synthesis()
+Reads from input
+synthesis_output['molecules'] — the list of molecule objects
+Returns
+dict — toxicity output with assessed_molecules, advanced, eliminated, summary
+Max runtime
+22 seconds (asyncio.wait_for timeout)
+On success
+dict with all keys from system prompt output format
+On failure
+{'error': str, 'assessed_molecules': [], 'advanced': [], 'eliminated': [], 'summary': {...}}
+
+async def run_toxicity(synthesis_output: dict) -> dict:
+    '''
+    Run the Toxicity Agent. Predicts ADMET profiles and assigns safety verdicts.
+    Args:
+        synthesis_output: dict returned by run_synthesis()
+    Returns:
+        dict with assessed_molecules, advanced, eliminated, summary
+    '''
+    molecules = synthesis_output.get('molecules', [])
+    if not molecules:
+        return {
+            'error': 'No molecules received from synthesis agent',
+            'assessed_molecules': [], 'advanced': [], 'eliminated': [],
+            'summary': {'total_assessed': 0, 'total_advanced': 0,
+                        'total_eliminated': 0, 'key_finding': 'No molecules to assess'}
+        }
+
+    llm   = ChatOpenAI(model=LLM_MODEL, temperature=0)
+    tools = [predict_admet, apply_safety_filters]
+    agent = create_react_agent(llm, tools)
+
+    molecules_json = json.dumps(molecules)
+    user_message = (
+        f'Assess the ADMET safety profile for these {len(molecules)} drug candidates:\n'
+        f'{molecules_json}\n\n'
+        f'Run ADMET prediction, apply safety filters, and return the assessment.'
+    )
+
+    try:
+        result = await asyncio.wait_for(
+            agent.ainvoke({
+                'messages': [
+                    SystemMessage(content=SYSTEM_PROMPT),
+                    HumanMessage(content=user_message)
+                ]
+            }),
+            timeout=22.0
+        )
+        final = result['messages'][-1].content
+        import re
+        clean = re.sub(r'```(?:json)?\s*', '', final).strip()
+        clean = re.sub(r'```\s*$', '', clean).strip()
+        parsed = json.loads(clean)
+        if 'assessed_molecules' not in parsed:
+            raise ValueError('Missing assessed_molecules key')
+        return parsed
+    except asyncio.TimeoutError:
+        return {'error': 'Toxicity agent timed out after 22 seconds',
+                'assessed_molecules': [], 'advanced': [], 'eliminated': [],
+                'summary': {'total_assessed': 0, 'total_advanced': 0,
+                            'total_eliminated': 0, 'key_finding': 'Timeout'}}
+    except Exception as e:
+        return {'error': f'Toxicity agent failed: {str(e)}',
+                'assessed_molecules': [], 'advanced': [], 'eliminated': [],
+                'summary': {'total_assessed': 0, 'total_advanced': 0,
+                            'total_eliminated': 0, 'key_finding': str(e)}}
+
+8. Exact Output Format
+When called with valid synthesis output for EGFR L858R, run_toxicity must return a dict like this:
+{
+  'assessed_molecules': [
+    {
+      'id': 'MOL-001', 'rank': 1,
+      'smiles': 'CC1=CC2=C...',
+      'mw': 432.0, 'logp': 2.8, 'hbd': 2, 'hba': 6,
+      'lipinski_pass': true, 'overall_score': 83,
+      'admet': {
+        'caco2': -4.8,
+        'bbb': 0.12,
+        'cyp3a4': 0.08,
+        'herg': 0.11,
+        'ames': 0.04,
+        'hepatotox': 0.09,
+        'prediction_failed': false
+      },
+      'verdict': 'ADVANCE',
+      'verdict_reason': 'All ADMET safety thresholds passed. hERG 0.11 (safe < 0.50).
+                         AMES 0.04 (non-mutagenic). Hepatotoxicity 0.09 (liver safe).',
+      'safety_flags': [],
+      'overall_safe': true
+    },
+    {
+      'id': 'MOL-003', 'rank': 3,
+      'admet': { 'herg': 0.82, 'ames': 0.71, ... },
+      'verdict': 'ELIMINATE',
+      'verdict_reason': 'Eliminated due to: hERG cardiotoxicity (cardiac arrhythmia risk): 0.82 (threshold 0.50)',
+      'safety_flags': [
+        'hERG cardiotoxicity (cardiac arrhythmia risk): 0.82 (threshold 0.50)',
+        'AMES mutagenicity (DNA damage / carcinogenicity risk): 0.71 (threshold 0.50)'
+      ],
+      'overall_safe': false
+    }
+  ],
+  'advanced':  [list of only ADVANCE molecules],
+  'eliminated': [list of only ELIMINATE molecules],
+  'summary': {
+    'total_assessed': 5,
+    'total_advanced': 3,
+    'total_eliminated': 2,
+    'key_finding': 'MOL-003 eliminated: hERG cardiotoxicity 0.82 and AMES mutagenicity 0.71 both exceed safety thresholds — this would have cost $50M to discover in a traditional wet lab.'
+  }
+}
+
+9. Test Function
+if __name__ == '__main__':
+    # Minimal mock synthesis output for standalone testing
+    mock_synthesis = {
+        'molecules': [
+            {   # Should ADVANCE — all properties in safe range
+                'id': 'MOL-001', 'rank': 1,
+                'smiles': 'CCOc1ccc2ncnc(Nc3cccc(Cl)c3)c2c1',
+                'mw': 393.8, 'logp': 3.4, 'hbd': 1, 'hba': 5,
+                'lipinski_pass': True, 'overall_score': 78
+            },
+            {   # Should ADVANCE
+                'id': 'MOL-002', 'rank': 2,
+                'smiles': 'Cc1ccc(-c2cc(NC(=O)c3ccc(CN4CCN(C)CC4)cc3)no2)cc1',
+                'mw': 420.5, 'logp': 2.9, 'hbd': 2, 'hba': 7,
+                'lipinski_pass': True, 'overall_score': 72
+            },
+        ]
+    }
+    print('Testing Toxicity Agent (A3)...')
+    print('Input: 2 mock molecules')
+    print('-' * 60)
+    result = asyncio.run(run_toxicity(mock_synthesis))
+    if 'error' in result and result['error']:
+        print(f'FAILED: {result["error"]}')
+    else:
+        summary = result['summary']
+        print(f'SUCCESS: {summary["total_assessed"]} assessed')
+        print(f'  Advanced:  {summary["total_advanced"]}')
+        print(f'  Eliminated: {summary["total_eliminated"]}')
+        print(f'  Key finding: {summary["key_finding"]}')
+        for m in result['assessed_molecules']:
+            print(f'  {m["id"]}  hERG:{m["admet"]["herg"]:.2f}  AMES:{m["admet"]["ames"]:.2f}  verdict:{m["verdict"]}')
+    print('-' * 60)
+    print('Test complete. Both mock molecules should show ADVANCE with low hERG/AMES.')
+    print('Run: python agents/toxicity.py')
+
+IMPORTANT FOR GEMINI
+After generating toxicity.py, run: python agents/toxicity.py — you must see SUCCESS with at least 1 molecule showing verdict=ADVANCE and realistic ADMET values (hERG between 0.05 and 0.40, AMES below 0.30). If you see prediction_failed=true for all molecules, the admet-ai model failed to load. Check the import and reinstall admet-ai.
+
+
+MolOracle  |  Agents A2 & A3 Engineering Spec  |  Technoverse Hackathon 2026

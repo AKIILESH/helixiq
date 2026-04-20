@@ -93,7 +93,7 @@ Total runtime: 75.0s  |  API cost: ~$0.38  |  Candidates passed: 3/5
                │
     ┌──────────┼──────────────┐
     ▼          ▼              ▼
-PostgreSQL   MongoDB      Weaviate
+Supabase   MongoDB      Weaviate
 (users/runs) (agent JSON) (PubMed embeddings)
 ```
 
@@ -109,7 +109,7 @@ PostgreSQL   MongoDB      Weaviate
 | API server | **FastAPI** | Async Python, SSE streaming, background tasks |
 | Gateway | **Spring Boot 3** | JWT auth, rate limiting, enterprise-grade Java |
 | Frontend | **React 18 + TypeScript** | Three-screen SPA, live SSE updates, 3D molecule viewer |
-| Databases | **PostgreSQL + MongoDB** | Structured runs + semi-structured agent JSON |
+| Databases | **Supabase + MongoDB** | Structured runs + semi-structured agent JSON |
 
 ---
 
@@ -259,7 +259,7 @@ moloracle/
 │   │   └── regulatory_writer.py# @tool: IND document LLM writer
 │   │
 │   ├── db/
-│   │   ├── postgres.py         # asyncpg: users, discovery_runs table
+│   │   ├── supabase.py         # asyncpg: users, discovery_runs table
 │   │   ├── mongo.py            # motor: agent outputs, regulatory docs
 │   │   └── weaviate_client.py  # Weaviate client, schema, upsert helpers
 │   │
@@ -388,7 +388,8 @@ LLM_PROVIDER=openai              # or: anthropic
 
 # Databases
 WEAVIATE_URL=http://localhost:8080
-POSTGRES_URL=postgresql+asyncpg://postgres:password@localhost:5432/moloracle
+SUPABASE_URL=https://[YOUR_PROJECT].supabase.co
+SUPABASE_KEY=eyJ...
 MONGODB_URL=mongodb://localhost:27017
 
 # App
@@ -412,8 +413,8 @@ jwt:
 
 spring:
   datasource:
-    url: jdbc:postgresql://localhost:5432/moloracle
-    username: postgres
+    url: jdbc:postgresql://aws-0-eu-central-1.pooler.supabase.com:5432/postgres
+    username: postgres.project_id
     password: password
 ```
 
@@ -441,7 +442,7 @@ Built for **Technoverse Hackathon 2026** — Cognizant Life Sciences track.
 
 - Industry theme: **Drug Discovery** (Life Sciences)
 - Evaluation criteria: Business value · Uniqueness · Implementability · Scalability
-- Stack constraint: Python, Java, JavaScript/TypeScript, React, Spring Boot, FastAPI, PostgreSQL, MongoDB, LangChain/LangGraph
+- Stack constraint: Python, Java, JavaScript/TypeScript, React, Spring Boot, FastAPI, Supabase, MongoDB, LangChain/LangGraph
 
 ---
 

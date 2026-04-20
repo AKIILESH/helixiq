@@ -1,0 +1,842 @@
+
+MolOracle
+AI Drug Discovery Platform
+Engineering Specification for Gemini Code Generation
+Document 1
+Hypothesis Agent — Python Spec
+Document 2
+Frontend — React + TypeScript Spec
+
+Technoverse Hackathon 2026  |  Life Sciences Track
+
+
+Document 1
+Hypothesis Agent — Complete Engineering Specification
+This document tells Gemini exactly what to build for the Hypothesis Agent (Agent 1) of MolOracle. Every function, every input, every output, every edge case is specified. Gemini should produce a single file: agents/hypothesis.py.
+What this agent does in one sentence
+Given a disease target, mutation, and clinical indication, the Hypothesis Agent searches a Weaviate vector database of scientific papers using semantic RAG, then uses an LLM to reason over those papers and return a structured JSON list of 2-3 molecular binding mechanisms that a drug candidate could exploit.
+
+1. File Structure and Location
+Create exactly one file at this path:
+moloracle-api/
+├── agents/
+│   └── hypothesis.py        ← CREATE THIS FILE
+├── main.py
+├── requirements.txt
+└── .env
+
+2. Imports and Dependencies
+The file must import exactly these packages. All are already installed via requirements.txt:
+import os, json, re, asyncio
+from typing import Optional
+from dotenv import load_dotenv
+
+import weaviate
+from sentence_transformers import SentenceTransformer
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
+from langchain_core.messages import HumanMessage, SystemMessage
+
+load_dotenv()
+
+3. Global Singletons — Lazy Initialisation
+These three objects are expensive to create. Initialise them once at module level using lazy loading. Do NOT initialise them at import time — only when first needed.
+_weaviate_client: Optional[weaviate.WeaviateClient] = None
+_embed_model: Optional[SentenceTransformer] = None
+_llm: Optional[ChatOpenAI] = None
+
+WEAVIATE_URL   = os.getenv('WEAVIATE_URL', 'http://localhost:8090')
+WEAVIATE_PORT  = int(WEAVIATE_URL.split(':')[-1])   # extracts 8090
+EMBED_MODEL    = 'all-MiniLM-L6-v2'
+COLLECTION     = 'PaperChunk'
+LLM_MODEL      = os.getenv('LLM_MODEL', 'gpt-4o-mini')
+
+def get_weaviate() -> weaviate.WeaviateClient:
+    global _weaviate_client
+    if _weaviate_client is None:
+        _weaviate_client = weaviate.connect_to_local(port=WEAVIATE_PORT)
+    return _weaviate_client
+
+def get_embed_model() -> SentenceTransformer:
+    global _embed_model
+    if _embed_model is None:
+        _embed_model = SentenceTransformer(EMBED_MODEL)
+    return _embed_model
+
+def get_llm() -> ChatOpenAI:
+    global _llm
+    if _llm is None:
+        _llm = ChatOpenAI(model=LLM_MODEL, temperature=0)
+    return _llm
+
+4. LangChain Tool Definitions
+Define exactly two tools decorated with @tool. These are the only tools the agent can call.
+
+4.1 Tool 1 — pubmed_search
+This is the RAG search tool. It embeds the query and does a vector similarity search in Weaviate.
+
+Parameter
+Specification
+Function name
+pubmed_search
+Decorator
+@tool  (from langchain_core.tools)
+Input: query
+str — the search query in plain English
+Input: n
+int — number of results to return. Default: 5. Max: 10
+Returns
+str — formatted string of n results, each containing: PMID, title, and full chunk text
+Error handling
+If Weaviate is unreachable: return 'ERROR: Weaviate unavailable. Using prior knowledge only.'
+Side effects
+None — read-only Weaviate query
+
+Exact implementation logic inside pubmed_search:
+@tool
+def pubmed_search(query: str, n: int = 5) -> str:
+    '''Search PubMed literature corpus for relevant scientific papers.
+    Use this to find mechanistic evidence, clinical data, and drug SAR.
+    Args:
+        query: Natural language search query
+        n: Number of results to return (default 5, max 10)
+    Returns:
+        Formatted string of paper chunks with PMID citations
+    '''
+    try:
+        client = get_weaviate()
+        model  = get_embed_model()
+        collection = client.collections.get(COLLECTION)
+        vector = model.encode(query).tolist()
+        results = collection.query.near_vector(
+            near_vector=vector,
+            limit=min(n, 10),
+            return_properties=['pmid', 'title', 'chunk', 'tags']
+        )
+        if not results.objects:
+            return 'No papers found for this query.'
+        parts = []
+        for obj in results.objects:
+            p = obj.properties
+            parts.append(
+                f"PMID:{p['pmid']} | {p['title']}\n"
+                f"Tags: {', '.join(p['tags'][:5])}\n"
+                f"Abstract: {p['chunk']}"
+            )
+        return '\n\n---\n\n'.join(parts)
+    except Exception as e:
+        return f'ERROR: Weaviate unavailable. Using prior knowledge only. ({str(e)})'
+
+4.2 Tool 2 — validate_mechanism_json
+A validation tool the agent can call on its own output to check it is well-formed before returning.
+
+Parameter
+Specification
+Function name
+validate_mechanism_json
+Decorator
+@tool
+Input: json_str
+str — the JSON string to validate
+Returns
+str — 'VALID' if the JSON is correct, or a specific error message describing what is wrong
+Validates
+Has 'mechanisms' key → is a list → each item has: rank(int), mechanism(str), rationale(str min 50 chars), candidate_class(str), key_pmids(list)
+Error handling
+Never raises — always returns a string
+
+@tool
+def validate_mechanism_json(json_str: str) -> str:
+    '''Validate that your output JSON is correctly structured.
+    Call this before returning your final answer.
+    Returns VALID or a description of what needs to be fixed.
+    '''
+    try:
+        data = json.loads(json_str)
+    except json.JSONDecodeError as e:
+        return f'INVALID JSON: {str(e)}'
+    if 'mechanisms' not in data:
+        return 'INVALID: missing top-level key mechanisms'
+    mechs = data['mechanisms']
+    if not isinstance(mechs, list) or len(mechs) == 0:
+        return 'INVALID: mechanisms must be a non-empty list'
+    required = ['rank','mechanism','rationale','candidate_class','key_pmids']
+    for i, m in enumerate(mechs):
+        for field in required:
+            if field not in m:
+                return f'INVALID: mechanism[{i}] missing field: {field}'
+        if len(m['rationale']) < 50:
+            return f'INVALID: mechanism[{i}] rationale too short (min 50 chars)'
+        if not isinstance(m['key_pmids'], list):
+            return f'INVALID: mechanism[{i}] key_pmids must be a list'
+    return 'VALID'
+
+5. LLM System Prompt
+This is the exact string to use as the system prompt. Do not paraphrase or shorten it. Copy it verbatim.
+
+SYSTEM_PROMPT = """You are a senior medicinal chemist with 20 years of experience
+in oncology drug discovery at a major pharmaceutical company.
+
+Your task: Given a disease target, mutation, and clinical indication, identify the
+2-3 most promising molecular mechanisms that a new drug candidate could exploit.
+
+INSTRUCTIONS:
+1. Always call pubmed_search at least TWICE with different queries to gather evidence.
+   First query: '{target} {mutation} inhibitor binding mechanism resistance'
+   Second query: '{target} {mutation} covalent allosteric drug candidate strategy'
+   Optional third query if needed: '{target} {mutation} {indication} clinical unmet need'
+
+2. Read the paper chunks carefully. Extract specific scientific evidence.
+
+3. Call validate_mechanism_json on your JSON before returning it.
+
+4. Return ONLY a valid JSON object with this exact structure and nothing else:
+{
+  'mechanisms': [
+    {
+      'rank': 1,
+      'mechanism': 'Short name of the binding/inhibition strategy',
+      'rationale': 'Minimum 2 sentences. Cite specific findings from the papers.
+                    Include the scientific reasoning for WHY this mechanism works
+                    for this specific mutation.',
+      'candidate_class': 'Specific drug class to design (e.g. 3rd-gen covalent
+                          acrylamide EGFR inhibitor targeting Cys797)',
+      'key_pmids': ['pmid1', 'pmid2'],
+      'confidence': 'high|medium|low',
+      'prior_art': 'Name any approved drugs using this mechanism, or None'
+    }
+  ],
+  'target_summary': 'One sentence describing why this target/mutation is important',
+  'unmet_need': 'One sentence on what current treatments fail to address'
+}
+
+Return ONLY the JSON. No preamble, no explanation, no markdown code fences."""
+
+6. Main Async Function — run_hypothesis
+This is the function that FastAPI's pipeline will call. It must be async and return a Python dict.
+
+Parameter
+Specification
+Function name
+run_hypothesis
+Signature
+async def run_hypothesis(target: str, mutation: str, indication: str) -> dict
+Input: target
+str — protein name, e.g. 'EGFR'
+Input: mutation
+str — mutation notation, e.g. 'L858R'
+Input: indication
+str — disease, e.g. 'Non-Small Cell Lung Cancer'
+Returns
+dict — parsed JSON from LLM, or error dict on failure
+Max runtime
+60 seconds (set timeout on the agent invoke)
+On success
+Returns dict with keys: mechanisms, target_summary, unmet_need
+On failure
+Returns {'error': str, 'mechanisms': [], 'target_summary': '', 'unmet_need': ''}
+
+async def run_hypothesis(target: str, mutation: str, indication: str) -> dict:
+    '''
+    Run the Hypothesis Agent for a given disease target.
+    Returns structured JSON with binding mechanisms.
+    '''
+    llm   = get_llm()
+    tools = [pubmed_search, validate_mechanism_json]
+    agent = create_react_agent(llm, tools)
+
+    user_message = (
+        f'Target protein: {target}\n'
+        f'Key mutation: {mutation}\n'
+        f'Clinical indication: {indication}\n\n'
+        f'Search the literature and identify the 2-3 best molecular mechanisms '
+        f'to exploit for designing a new drug candidate against {target} {mutation}.'
+    )
+
+    try:
+        result = await asyncio.wait_for(
+            agent.ainvoke({
+                'messages': [
+                    SystemMessage(content=SYSTEM_PROMPT),
+                    HumanMessage(content=user_message)
+                ]
+            }),
+            timeout=60.0
+        )
+        # Extract the final message content
+        final_content = result['messages'][-1].content
+
+        # Strip markdown fences if LLM adds them despite instructions
+        clean = re.sub(r'```(?:json)?\s*', '', final_content).strip()
+        clean = re.sub(r'```\s*$', '', clean).strip()
+
+        # Parse JSON
+        parsed = json.loads(clean)
+
+        # Ensure mechanisms list exists
+        if 'mechanisms' not in parsed:
+            raise ValueError('LLM returned JSON without mechanisms key')
+
+        return parsed
+
+    except asyncio.TimeoutError:
+        return {
+            'error': 'Hypothesis agent timed out after 60 seconds',
+            'mechanisms': [], 'target_summary': '', 'unmet_need': ''
+        }
+    except json.JSONDecodeError as e:
+        return {
+            'error': f'LLM returned invalid JSON: {str(e)}',
+            'mechanisms': [], 'target_summary': '', 'unmet_need': ''
+        }
+    except Exception as e:
+        return {
+            'error': f'Hypothesis agent failed: {str(e)}',
+            'mechanisms': [], 'target_summary': '', 'unmet_need': ''
+        }
+
+7. Exact Output Format — What run_hypothesis Returns
+When called with target='EGFR', mutation='L858R', indication='NSCLC', the function must return a Python dict that looks exactly like this:
+
+{
+  'mechanisms': [
+    {
+      'rank': 1,
+      'mechanism': 'Covalent inhibition of Cys797 in ATP binding pocket',
+      'rationale': 'The L858R mutation stabilises EGFR in its active conformation,
+                    keeping Cys797 accessible for covalent bond formation (PMID:24065731).
+                    Third-generation inhibitors like osimertinib prove this mechanism
+                    clinically but fail when C797S resistance emerges (PMID:26632267).
+                    A fourth-generation covalent inhibitor must accommodate C797S while
+                    retaining Cys797 engagement in the C797S-in-trans configuration.',
+      'candidate_class': '4th-generation acrylamide-based covalent EGFR inhibitor
+                          with extended back-pocket binding to accommodate C797S',
+      'key_pmids': ['24065731', '29151359', '26632267', '34035119'],
+      'confidence': 'high',
+      'prior_art': 'Osimertinib (Tagrisso) — overcomes T790M but fails at C797S'
+    },
+    {
+      'rank': 2,
+      'mechanism': 'Allosteric inhibition via C-helix displacement',
+      'rationale': 'Allosteric inhibitors like EAI045 bind outside the ATP site and
+                    do not require Cys797, making them inherently C797S-independent
+                    (PMID:28947956). They stabilise the inactive EGFR conformation by
+                    displacing the regulatory C-helix. Combined with cetuximab, EAI045
+                    showed tumor regression in triple-mutant mouse models.',
+      'candidate_class': 'Allosteric EGFR inhibitor targeting inactive C-helix conformation
+                          — Cys797-independent, active against triple-mutant EGFR',
+      'key_pmids': ['28947956', '32109415'],
+      'confidence': 'medium',
+      'prior_art': 'EAI045 (preclinical only — no approved drug yet)'
+    }
+  ],
+  'target_summary': 'EGFR L858R constitutively activates the kinase domain and drives
+                      oncogene-addicted NSCLC, affecting ~180,000 patients/year globally.
+                      Current standard of care osimertinib fails within 18 months due to
+                      C797S resistance, leaving patients with no approved targeted option.',
+  'unmet_need': 'No approved drug exists for EGFR L858R/T790M/C797S triple-mutant NSCLC;
+                  median OS after osimertinib progression is only 8-12 months on chemotherapy.'
+}
+
+8. Test Function — Include at Bottom of File
+Include this test at the bottom of hypothesis.py so the developer can verify it works by running: python agents/hypothesis.py
+
+if __name__ == '__main__':
+    import asyncio
+    print('Testing Hypothesis Agent...')
+    print('Target: EGFR | Mutation: L858R | Indication: NSCLC')
+    print('-' * 60)
+    result = asyncio.run(run_hypothesis('EGFR', 'L858R', 'Non-Small Cell Lung Cancer'))
+    if 'error' in result and result['error']:
+        print(f'FAILED: {result["error"]}')
+    else:
+        print(f'SUCCESS: {len(result["mechanisms"])} mechanisms found')
+        for m in result['mechanisms']:
+            print(f'  #{m["rank"]}: {m["mechanism"]} (confidence: {m["confidence"]})')
+            print(f'       PMIDs: {", ".join(m["key_pmids"])}')
+        print(f'Target summary: {result["target_summary"][:80]}...')
+        print(f'Unmet need: {result["unmet_need"][:80]}...')
+    print('-' * 60)
+    print('Test complete. If you see 2 mechanisms, the agent is working correctly.')
+
+IMPORTANT FOR GEMINI
+After generating this file, Gemini must test it by running: python agents/hypothesis.py — it must print SUCCESS and show 2 mechanism names. If it prints FAILED, fix the error before proceeding to the next agent.
+
+
+Document 2
+Frontend — Complete React + TypeScript Specification
+This document tells Gemini exactly what to build for the MolOracle React frontend. Every screen, every component, every prop, every API call, every state variable is specified. Gemini should produce a complete Vite React TypeScript project.
+What the frontend does
+A 3-screen React web app: Screen 1 accepts the disease target input. Screen 2 shows a live pipeline with 4 agent cards updating in real time via Server-Sent Events. Screen 3 displays results including ranked molecules, ADMET scores, and the regulatory document.
+
+1. Project Setup
+The project is already bootstrapped. Install these packages:
+npm create vite@latest moloracle-frontend -- --template react-ts
+cd moloracle-frontend
+npm install
+npm install axios react-router-dom recharts
+npm install -D tailwindcss @types/node
+
+Create src/config.ts with:
+export const API_BASE = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
+
+Create src/types.ts with all shared types — the frontend uses these everywhere:
+// src/types.ts
+export type AgentStatus = 'waiting' | 'running' | 'done' | 'error';
+
+export interface AgentEvent {
+  agent: 'hypothesis' | 'synthesis' | 'toxicity' | 'regulatory' | 'done';
+  status: 'running' | 'done' | 'error';
+  summary?: string;
+  output?: unknown;
+  latency_ms?: number;
+}
+
+export interface Mechanism {
+  rank: number;
+  mechanism: string;
+  rationale: string;
+  candidate_class: string;
+  key_pmids: string[];
+  confidence: 'high' | 'medium' | 'low';
+  prior_art: string;
+}
+
+export interface Molecule {
+  id: string;           // e.g. 'MOL-001'
+  smiles: string;
+  rank: number;
+  mw: number;           // molecular weight in Da
+  logp: number;
+  hbd: number;          // hydrogen bond donors
+  hba: number;          // hydrogen bond acceptors
+  synth_score: number;  // synthesizability 1-10 (lower = easier)
+  lipinski_pass: boolean;
+  admet: ADMETProfile;
+  overall_score: number; // 0-100
+}
+
+export interface ADMETProfile {
+  herg: number;         // 0-1, lower = safer
+  ames: number;         // 0-1, lower = safer
+  hepatotox: number;    // 0-1, lower = safer
+  caco2: number;        // log cm/s, more negative = better absorption
+  bbb: number;          // 0-1, lower = stays out of brain (good for cancer drugs)
+  cyp3a4: number;       // 0-1, lower = less liver metabolism interference
+  overall_safe: boolean;
+}
+
+export interface DiscoveryResult {
+  run_id: string;
+  target: string;
+  mutation: string;
+  indication: string;
+  hypothesis: { mechanisms: Mechanism[]; target_summary: string; unmet_need: string; };
+  molecules: Molecule[];
+  regulatory_doc: string;  // Markdown string
+  total_runtime_ms: number;
+}
+
+2. App Routing — src/App.tsx
+Use React Router v6. Three routes, each a full-page component:
+// src/App.tsx
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import InputScreen   from './screens/InputScreen';
+import PipelineScreen from './screens/PipelineScreen';
+import ResultsScreen  from './screens/ResultsScreen';
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <Routes>
+        <Route path='/'           element={<InputScreen />} />
+        <Route path='/pipeline/:runId' element={<PipelineScreen />} />
+        <Route path='/results/:runId'  element={<ResultsScreen />} />
+        <Route path='*'           element={<Navigate to='/' />} />
+      </Routes>
+    </BrowserRouter>
+  );
+}
+
+3. Screen 1 — InputScreen (src/screens/InputScreen.tsx)
+What the user sees
+A clean centered card. Header: 'Configure Target' and subtitle 'Provide the biological parameters to initialize the multi-agent discovery pipeline.' Three labeled inputs. One primary button. A loading state while the API call is in flight.
+
+3.1 Component State
+const [target, setTarget]       = useState('');       // e.g. 'EGFR'
+const [mutation, setMutation]   = useState('');       // e.g. 'L858R'
+const [indication, setIndication] = useState('');    // e.g. 'Non-Small Cell Lung Cancer'
+const [loading, setLoading]     = useState(false);
+const [error, setError]         = useState<string | null>(null);
+
+3.2 The Three Input Fields
+Field
+Label
+Placeholder
+Validation
+Target Protein
+Target Protein
+e.g. EGFR, KRAS, HER2
+Required, min 2 chars, uppercase on blur
+Key Mutation
+Key Mutation
+e.g. L858R, G12C
+Required, min 2 chars
+Clinical Indication
+Clinical Indication
+e.g. Non-Small Cell Lung Cancer
+Required, min 5 chars
+
+3.3 Button Behaviour
+	•	Label: 'Start Autonomous Discovery' when idle
+	•	Label: 'Initializing pipeline...' with a spinning circle icon when loading=true
+	•	Disabled when: loading=true OR any field fails validation
+	•	On click: call handleSubmit()
+
+3.4 handleSubmit Logic — Exact Steps
+async function handleSubmit() {
+  setLoading(true);
+  setError(null);
+  try {
+    const response = await axios.post(`${API_BASE}/api/discover`, {
+      target: target.trim().toUpperCase(),
+      mutation: mutation.trim().toUpperCase(),
+      indication: indication.trim()
+    });
+    const { run_id } = response.data;
+    // Navigate to pipeline screen, passing form values as state
+    navigate(`/pipeline/${run_id}`, {
+      state: { target, mutation, indication }
+    });
+  } catch (err) {
+    setError('Could not connect to MolOracle API. Is the backend running?');
+    setLoading(false);
+  }
+  // Do NOT setLoading(false) on success — navigation unmounts this component
+}
+
+3.5 Visual Design Requirements
+	•	Background: very dark navy (#0A0F1E) full screen
+	•	Center card: dark card (#111827), border 1px #1E293B, border-radius 16px, padding 48px, max-width 520px
+	•	Small teal pill above title: text 'Multi-Agent Pipeline' background #0D9E75 20% opacity, text #0D9E75
+	•	Title: 'Configure Target' — white, 28px, font-weight 600
+	•	Subtitle: 'Provide the biological parameters...' — gray #64748B, 14px
+	•	Input labels: uppercase, letter-spacing 0.08em, font-size 11px, color #94A3B8
+	•	Input fields: background #1E293B, border 1px #334155, border-radius 8px, color white, padding 12px 16px, font-size 15px. On focus: border changes to #0D9E75
+	•	Button: background #0D9E75, color white, border-radius 8px, full width, height 48px, font-size 15px font-weight 600. Hover: #0B8A65
+	•	Error message: red text #EF4444, centered, 14px, appears below button
+
+4. Screen 2 — PipelineScreen (src/screens/PipelineScreen.tsx)
+What the user sees
+Full dark screen. Top: target/mutation/indication displayed as read-only pills. Center: 4 agent cards in a 2x2 grid. Each card transitions: waiting → running (with animation) → done (with green tick and summary text). Bottom: a live countdown timer from 90 seconds. When all 4 agents are done, an automatic redirect to the results screen after a 1.5 second delay.
+
+4.1 SSE Connection Logic
+// Get run_id from URL params, target/mutation/indication from navigation state
+const { runId } = useParams<{ runId: string }>();
+const location  = useLocation();
+const navigate  = useNavigate();
+const { target, mutation, indication } = location.state ?? {};
+
+// Agent state — one entry per agent
+const [agents, setAgents] = useState<Record<string, AgentStatus>>({
+  hypothesis:  'waiting',
+  synthesis:   'waiting',
+  toxicity:    'waiting',
+  regulatory:  'waiting',
+});
+const [summaries, setSummaries] = useState<Record<string, string>>({});
+const [latencies, setLatencies] = useState<Record<string, number>>({});
+const [elapsed, setElapsed]     = useState(0);   // seconds
+const [isDone, setIsDone]       = useState(false);
+
+useEffect(() => {
+  const es = new EventSource(`${API_BASE}/api/discover/${runId}/stream`);
+
+  es.onmessage = (event) => {
+    const data: AgentEvent = JSON.parse(event.data);
+
+    if (data.agent === 'done') {
+      es.close();
+      setIsDone(true);
+      // Redirect to results after short delay so user sees all 4 done
+      setTimeout(() => navigate(`/results/${runId}`), 1500);
+      return;
+    }
+
+    setAgents(prev => ({ ...prev, [data.agent]: data.status }));
+    if (data.summary) setSummaries(prev => ({ ...prev, [data.agent]: data.summary! }));
+    if (data.latency_ms) setLatencies(prev => ({ ...prev, [data.agent]: data.latency_ms! }));
+  };
+
+  es.onerror = () => {
+    es.close();
+  };
+
+  // Elapsed timer
+  const timer = setInterval(() => setElapsed(s => s + 1), 1000);
+
+  return () => { es.close(); clearInterval(timer); };
+}, [runId]);
+
+4.2 AgentCard Component — Exact Specification
+Create a separate component: src/components/AgentCard.tsx
+
+Prop
+Type and description
+agentId
+string — 'hypothesis' | 'synthesis' | 'toxicity' | 'regulatory'
+name
+string — display name, e.g. 'Hypothesis Agent'
+timeRange
+string — e.g. '0–18 sec'
+description
+string — one line describing what this agent does
+status
+AgentStatus — 'waiting' | 'running' | 'done' | 'error'
+summary
+string | undefined — short output summary from backend
+latencyMs
+number | undefined — actual time taken in ms
+accentColor
+string — hex color for this agent's accent
+
+Visual states of each AgentCard:
+Status
+Card border
+Card background
+Content
+waiting
+1px #1E293B
+#111827
+Agent name + time range in gray. Awaiting... in dim text.
+running
+1.5px accent color
+#111827 with subtle glow
+Animated pulse ring. Processing... in accent color. Spinning icon.
+done
+1.5px #0D9E75
+#0D1F18 (very dark green tint)
+Green checkmark. Agent name bold. Summary text in light green. Latency in ms.
+error
+1.5px #EF4444
+#1F0F0F
+Red X icon. Agent failed text in red.
+
+The four agents and their props — hard-code these in PipelineScreen:
+const AGENT_CONFIGS = [
+  {
+    agentId: 'hypothesis',
+    name: 'Hypothesis Agent',
+    timeRange: '0–18 sec',
+    description: 'RAG search over 30M PubMed papers to identify binding mechanisms',
+    accentColor: '#0D9E75',
+  },
+  {
+    agentId: 'synthesis',
+    name: 'Synthesis Agent',
+    timeRange: '18–40 sec',
+    description: 'Generates SMILES structures, scores by Lipinski Rule of Five',
+    accentColor: '#3B82F6',
+  },
+  {
+    agentId: 'toxicity',
+    name: 'Toxicity Agent',
+    timeRange: '40–62 sec',
+    description: 'Predicts full ADMET profile via graph neural network',
+    accentColor: '#8B5CF6',
+  },
+  {
+    agentId: 'regulatory',
+    name: 'Regulatory Writer',
+    timeRange: '62–85 sec',
+    description: 'Writes FDA IND pre-submission document in regulatory language',
+    accentColor: '#F59E0B',
+  },
+];
+
+4.3 Timer Display
+	•	Show elapsed seconds in large text: e.g. '47s elapsed'
+	•	Also show '< 90s target' next to it in gray
+	•	When isDone=true: show 'Complete — redirecting to results...' in teal
+
+5. Screen 3 — ResultsScreen (src/screens/ResultsScreen.tsx)
+What the user sees
+Three panels stacked vertically. Panel 1: the top 5 ranked molecules as cards with scores. Panel 2: ADMET radar chart for the top molecule. Panel 3: the full regulatory document rendered from Markdown. A 'New Discovery' button navigates back to Screen 1.
+
+5.1 Data Fetching
+const { runId } = useParams<{ runId: string }>();
+const [result, setResult] = useState<DiscoveryResult | null>(null);
+const [loading, setLoading] = useState(true);
+const [error, setError]     = useState<string | null>(null);
+
+useEffect(() => {
+  axios.get(`${API_BASE}/api/discover/${runId}/result`)
+    .then(r => { setResult(r.data); setLoading(false); })
+    .catch(() => { setError('Failed to load results'); setLoading(false); });
+}, [runId]);
+
+5.2 Panel 1 — Molecule Cards
+Render result.molecules as a list of cards. Each card shows:
+	•	Molecule ID badge (e.g. 'MOL-001') in teal
+	•	Overall score as a large number (0-100) with color: green if >80, amber if 60-80, red if <60
+	•	SMILES string in monospace font, truncated to 50 chars with tooltip showing full string
+	•	Property row: MW · LogP · HBD · HBA — each as a small pill
+	•	Lipinski badge: green 'Ro5 PASS' or red 'Ro5 FAIL'
+	•	Synthesizability score: 'Synth: 3.2/10' in gray
+	•	ADMET summary: single line showing hERG and AMES values
+
+5.3 Panel 2 — ADMET Radar Chart
+Use Recharts RadarChart for the top molecule (rank 1). Six axes:
+// The radar chart inverts values so 'outward = safer'
+// For hERG/AMES/hepatotox: chart value = (1 - raw_value) * 100
+// For caco2: normalize -6 to 0 range → 0 to 100
+// For bbb:   chart value = (1 - raw_value) * 100  (low BBB = good for cancer drugs)
+// For cyp3a4: chart value = (1 - raw_value) * 100
+
+const radarData = [
+  { axis: 'hERG Safety',    value: (1 - mol.admet.herg) * 100 },
+  { axis: 'Non-Mutagenic',  value: (1 - mol.admet.ames) * 100 },
+  { axis: 'Liver Safe',     value: (1 - mol.admet.hepatotox) * 100 },
+  { axis: 'Absorption',     value: Math.min(100, (mol.admet.caco2 + 6) / 6 * 100) },
+  { axis: 'CNS Exclude',   value: (1 - mol.admet.bbb) * 100 },
+  { axis: 'CYP3A4 Safe',   value: (1 - mol.admet.cyp3a4) * 100 },
+];
+
+// Show RadarChart from recharts
+// Fill color: #0D9E75 at 40% opacity
+// Stroke color: #0D9E75
+// Grid: polar grid, 5 levels
+// Outer domain: [0, 100]
+
+5.4 Panel 3 — Regulatory Document
+Render result.regulatory_doc (a Markdown string) as formatted HTML. Use a simple regex-based renderer or install react-markdown:
+npm install react-markdown
+
+// In component:
+import ReactMarkdown from 'react-markdown';
+
+<div style={{ background:'#111827', borderRadius:12, padding:'2rem',
+              border:'1px solid #1E293B' }}>
+  <h3 style={{ color:'#0D9E75', marginBottom:'1rem' }}>
+    FDA IND Pre-Submission Summary
+  </h3>
+  <ReactMarkdown
+    components={{
+      h1: ({children}) => <h2 style={{color:'white',marginTop:'1.5rem'}}>{children}</h2>,
+      h2: ({children}) => <h3 style={{color:'#94A3B8',marginTop:'1rem'}}>{children}</h3>,
+      p:  ({children}) => <p  style={{color:'#CBD5E1',lineHeight:1.7}}>{children}</p>,
+      strong: ({children}) => <strong style={{color:'white'}}>{children}</strong>,
+    }}
+  >
+    {result.regulatory_doc}
+  </ReactMarkdown>
+</div>
+
+5.5 Export Button
+// Simple print-to-PDF export
+function handleExport() {
+  window.print();
+}
+
+// Button at top right of results screen:
+// Label: 'Export PDF'
+// Style: outline button, border #0D9E75, color #0D9E75
+
+5.6 New Discovery Button
+// Bottom of the page
+<button onClick={() => navigate('/')}
+        style={{ background:'#0D9E75', color:'white', padding:'12px 32px',
+                 borderRadius:8, fontSize:15, fontWeight:600, border:'none',
+                 cursor:'pointer' }}>
+  Start New Discovery
+</button>
+
+6. Global Design System — Apply to All Screens
+Token
+Value
+Page background
+#0A0F1E (very dark navy)
+Card background
+#111827 (dark gray-navy)
+Card border
+1px solid #1E293B
+Card border-radius
+12–16px
+Primary teal
+#0D9E75
+Primary teal hover
+#0B8A65
+Purple accent
+#8B5CF6
+Amber accent
+#F59E0B
+Blue accent
+#3B82F6
+Text primary
+#F1F5F9 (near white)
+Text secondary
+#94A3B8 (muted gray)
+Text tertiary
+#475569 (dim gray)
+Success green
+#0D9E75
+Error red
+#EF4444
+Font
+System UI stack: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif
+Monospace font
+'JetBrains Mono', 'Fira Code', Consolas, monospace
+Base font size
+15px
+Line height
+1.6
+
+7. API Contract — What the Frontend Expects from Backend
+The frontend makes exactly these API calls:
+
+Method + Path
+Called from
+Expected response
+POST /api/discover
+InputScreen on submit
+{ run_id: string }
+GET /api/discover/{runId}/stream
+PipelineScreen
+SSE stream of AgentEvent objects
+GET /api/discover/{runId}/result
+ResultsScreen
+DiscoveryResult object
+
+The SSE stream emits these event types in order:
+// Event 1 — agent starts
+{ 'agent': 'hypothesis', 'status': 'running', 'summary': null }
+
+// Event 2 — agent completes
+{ 'agent': 'hypothesis', 'status': 'done',
+  'summary': '2 mechanisms found: Covalent Cys797 inhibition, Allosteric C-helix',
+  'latency_ms': 14200 }
+
+// ...repeat for synthesis, toxicity, regulatory...
+
+// Final event — pipeline complete
+{ 'agent': 'done', 'status': 'complete' }
+
+8. Instructions for Gemini
+READ THIS BEFORE GENERATING CODE
+Generate all files listed below. Do not ask for clarification — all decisions are already made in this spec. If a design decision is not specified, use the global design system colors from Section 6. All components use inline styles (no CSS files, no Tailwind). The project uses TypeScript — all props and state must be typed.
+
+Generate these files, in this order:
+src/types.ts                          ← shared TypeScript interfaces
+src/config.ts                         ← API_BASE constant
+src/App.tsx                           ← Router with 3 routes
+src/screens/InputScreen.tsx           ← Screen 1
+src/components/AgentCard.tsx          ← reusable agent card
+src/screens/PipelineScreen.tsx        ← Screen 2 with SSE
+src/screens/ResultsScreen.tsx         ← Screen 3 with results
+src/main.tsx                          ← entry point (minimal changes)
+
+Test instructions for Gemini
+After generating all files: run npm run dev. Open http://localhost:5173. You should see the dark InputScreen. Type 'EGFR', 'L858R', 'Non-Small Cell Lung Cancer'. Click Start Autonomous Discovery. You should be redirected to /pipeline/{runId} and see 4 gray agent cards. If the backend is running at port 8000, the cards should update in real time.
+
+MolOracle  |  Engineering Specifications  |  Technoverse Hackathon 2026  |  Life Sciences
